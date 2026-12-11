@@ -15,6 +15,7 @@ mod ui;
 mod logo;
 mod update;
 mod sep;
+mod speech;
 mod split;
 mod vibe;
 mod words;
@@ -187,6 +188,113 @@ async fn main() {
         backtest::run(std::path::Path::new(&b));
         std::process::exit(0);
     }
+    if let Some(dir) = arg("--speech-whisper") {
+        let mut files = Vec::new();
+        tracks::collect_audio_pub(std::path::Path::new(&dir), &mut files);
+        files.sort();
+        for f in files {
+            let Ok(pcm) = tracks::decode_pcm(&f) else { continue };
+            let name: String = f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default().chars().take(40).collect();
+            let n = (28.0 * tracks::SR as f32) as usize;
+            match words::transcribe_vocal(&pcm[..n.min(pcm.len())], 0) {
+                Ok(w) => {
+                    let mut line = String::new();
+                    for x in w.iter().take(60) {
+                        line.push_str(&format!("{:.0}:{} ", x.t0, x.text));
+                    }
+                    println!("== {}\n   {}", name, line);
+                }
+                Err(e) => println!("== {} ERR {}", name, e),
+            }
+        }
+        std::process::exit(0);
+    }
+    if let Some(dir) = arg("--speech-scan") {
+        let mut files = Vec::new();
+        tracks::collect_audio_pub(std::path::Path::new(&dir), &mut files);
+        files.sort();
+        let (mut n, mut flagged) = (0, 0);
+        for f in files {
+            let Ok(pcm) = tracks::decode_pcm(&f) else { continue };
+            let name: String = f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default().chars().take(60).collect();
+            n += 1;
+            if args.iter().any(|a| a == "--verbose") {
+                println!("{}  {}", &name.chars().take(26).collect::<String>(), speech::debug_flags(&pcm));
+            }
+            if let Some(ms) = speech::music_start(&pcm) {
+                flagged += 1;
+                println!("SPEECH  music from {:5.1}s  {}", ms, name);
+            }
+        }
+        println!("flagged {} of {}", flagged, n);
+        std::process::exit(0);
+    }
+    if args.iter().any(|a| a == "--loop-scan") {
+        let dir = tracks::find_default_music().unwrap_or_else(|| std::path::PathBuf::from("music"));
+        let dir = arg("--loop-scan").map(std::path::PathBuf::from).unwrap_or(dir);
+        let prog = std::sync::Arc::new(Mutex::new(tracks::Progress::default()));
+        tracks::start_scan(dir, prog.clone());
+        while !prog.lock().unwrap().finished {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        let mut tv = prog.lock().unwrap().result.take().unwrap_or_default();
+        tracks::finalize(&mut tv);
+        let mut n = 0;
+        for t in &tv {
+            let name: String = t.title.chars().take(44).collect();
+            match dj::tail_loop(t) {
+                Some(l) => {
+                    n += 1;
+                    let au = dj::loop_audio_score(&t.audio(), &l, t.a.bpm);
+                    println!("LOOP {} bars  bars-score {:.2}  audio-score {:.3} {}  at {}  {}", l.bars, l.score, au, if au >= dj::LOOP_AUDIO_MIN { "USE" } else { "no " }, dj::clock_str(l.a), name);
+                }
+                None => println!("  -   {}", name),
+            }
+        }
+        println!("{} of {} songs end on a loop", n, tv.len());
+        std::process::exit(0);
+    }
+    if let Some(qa) = arg("--scratch-demo") {
+        // --scratch-demo <song a> <song b> <out.wav>: 8 s of A, the scratch move, 8 s of B
+        let qb = args.iter().position(|a| a == "--scratch-demo").and_then(|i| args.get(i + 2).cloned()).unwrap_or_default();
+        let out = args.iter().position(|a| a == "--scratch-demo").and_then(|i| args.get(i + 3).cloned()).unwrap_or_else(|| "scratch_demo.wav".to_string());
+        let load = |p: &str| -> Option<tracks::Track> {
+            let pcm = tracks::decode_pcm(std::path::Path::new(p)).ok()?;
+            let mut v = vec![tracks::build_track_for_probe(p, pcm)];
+            tracks::finalize(&mut v);
+            v.pop()
+        };
+        let (Some(ta), Some(tb)) = (load(&qa), load(&qb)) else {
+            eprintln!("could not load the songs");
+            std::process::exit(1);
+        };
+        let sr = tracks::SR as f64;
+        let mut m = Mixer::new();
+        m.set_sr(tracks::SR as f32);
+        let spb = sr * 60.0 / ta.a.bpm as f64;
+        let p0 = ta.a.origin + ((ta.samples() as f64 * 0.4 - ta.a.origin) / (4.0 * spb)).floor() * 4.0 * spb;
+        m.decks[0].pcm = Some(ta.audio());
+        m.decks[0].track = Some(0);
+        m.decks[0].pos = p0;
+        m.decks[0].bpm = ta.a.bpm;
+        m.decks[0].origin = ta.a.origin;
+        m.decks[0].norm = ta.a.gain;
+        m.decks[0].playing = true;
+        m.decks[1].pcm = Some(tb.audio());
+        m.decks[1].track = Some(1);
+        m.decks[1].bpm = tb.a.bpm;
+        m.decks[1].origin = tb.a.origin;
+        m.decks[1].norm = tb.a.gain;
+        let dur = 6.0 * 60.0 / ta.a.bpm;
+        m.pending = Some(engine::Pending { deck_in: 1, trigger: p0 + 8.0 * sr, start_pos: dj::scratch_entry(&tb), in_rate: 1.0, dur_secs: dur, style: Style::Scratch, out_bpm_eff: ta.a.bpm, script: None, loop_out: None });
+        let secs = 8.0 + dur + 8.0;
+        let mut buf = vec![0f32; (tracks::SR as f32 * secs) as usize * 2];
+        m.render(&mut buf, 2);
+        let mono: Vec<f32> = buf.chunks(2).map(|f| f[0]).collect();
+        sep::write_wav(std::path::Path::new(&out), &mono, tracks::SR);
+        println!("wrote {} ({:.1} s, peak {:.2}, biggest jump {:.2})", out, secs, m.peak_seen, m.max_jump);
+        std::process::exit(0);
+    }
     if args.iter().any(|a| a == "--lib-stats") {
         let dir = tracks::find_default_music().unwrap_or_else(|| std::path::PathBuf::from("music"));
         let prog = std::sync::Arc::new(Mutex::new(tracks::Progress::default()));
@@ -208,6 +316,16 @@ async fn main() {
     if args.iter().any(|a| a == "--onnx-inspect") {
         sep::inspect();
         std::process::exit(0);
+    }
+    if let Some(song) = arg("--stems-hq") {
+        let out = args.iter().position(|a| a == "--stems-hq").and_then(|i| args.get(i + 2).cloned()).unwrap_or_else(|| "stems_hq".to_string());
+        match sep::stems_hq(std::path::Path::new(&song), std::path::Path::new(&out)) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("stems-hq failed: {}", e);
+                std::process::exit(1);
+            }
+        }
     }
     if let Some(song) = arg("--sep-test") {
         let out = args.iter().position(|a| a == "--sep-test").and_then(|i| args.get(i + 2).cloned()).unwrap_or_else(|| "sep_test".to_string());
@@ -472,7 +590,7 @@ async fn main() {
                 m.decks[1].origin = tb.a.origin;
                 m.decks[1].norm = if mute == 1 { 0.0 } else { tb.a.gain };
                 if mute != 3 {
-                    m.pending = Some(engine::Pending { deck_in: 1, trigger: p0 + 5.0 * sr, start_pos: tb.samples() as f64 * 0.2, in_rate: 1.0, dur_secs: 6.0, style, out_bpm_eff: ta.a.bpm, script: None });
+                    m.pending = Some(engine::Pending { deck_in: 1, trigger: p0 + 5.0 * sr, start_pos: tb.samples() as f64 * 0.2, in_rate: 1.0, dur_secs: 6.0, style, out_bpm_eff: ta.a.bpm, script: None, loop_out: None });
                 }
                 let mut buf = vec![0f32; SR as usize * 17 * 2];
                 m.render(&mut buf, 2);
@@ -838,7 +956,7 @@ async fn main() {
                     m.decks[1].norm = tb.a.gain;
                     let rate = ta.a.bpm as f64 / tb.a.bpm as f64;
                     let dur = 16.0 * 60.0 / ta.a.bpm;
-                    m.pending = Some(engine::Pending { deck_in: 1, trigger: p0 + 2.0 * bar, start_pos: tb.a.origin + 8.0 * bar_b, in_rate: rate, dur_secs: dur, style: Style::Blend, out_bpm_eff: ta.a.bpm, script: None });
+                    m.pending = Some(engine::Pending { deck_in: 1, trigger: p0 + 2.0 * bar, start_pos: tb.a.origin + 8.0 * bar_b, in_rate: rate, dur_secs: dur, style: Style::Blend, out_bpm_eff: ta.a.bpm, script: None, loop_out: None });
                     let mut buf = vec![0f32; SR as usize * 12 * 2];
                     m.render(&mut buf, 2);
                     let w = SR as usize / 2;
@@ -885,7 +1003,7 @@ async fn main() {
                     m.decks[1].norm = tb.a.gain;
                     let rate = ta.a.bpm as f64 / tb.a.bpm as f64;
                     let dur = 16.0 * 60.0 / ta.a.bpm;
-                    m.pending = Some(engine::Pending { deck_in: 1, trigger: p0 + 2.0 * bar, start_pos: tb.a.origin + 8.0 * bar_b, in_rate: rate, dur_secs: dur, style: Style::Blend, out_bpm_eff: ta.a.bpm, script: None });
+                    m.pending = Some(engine::Pending { deck_in: 1, trigger: p0 + 2.0 * bar, start_pos: tb.a.origin + 8.0 * bar_b, in_rate: rate, dur_secs: dur, style: Style::Blend, out_bpm_eff: ta.a.bpm, script: None, loop_out: None });
                     let secs = 12usize;
                     let mut buf = vec![0f32; SR as usize * secs * 2];
                     m.render(&mut buf, 2);

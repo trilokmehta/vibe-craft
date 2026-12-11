@@ -498,7 +498,13 @@ pub(crate) fn resample(x: &[f32], from: u32, to: u32) -> Vec<f32> {
 /// Returns the 6 model stems as mono 44.1 kHz (stereo is folded down as each window
 /// arrives, which halves the memory this needs).
 fn run_model(l: &[f32], r: &[f32], progress: &AtomicU32, cancel: &std::sync::atomic::AtomicBool) -> Result<Vec<Vec<f32>>, String> {
+    run_model_ch(l, r, progress, cancel, false)
+}
+
+/// Stereo = true returns 12 channels (stem 0 L, stem 0 R, stem 1 L, ...) instead of 6 mono stems.
+fn run_model_ch(l: &[f32], r: &[f32], progress: &AtomicU32, cancel: &std::sync::atomic::AtomicBool, stereo: bool) -> Result<Vec<Vec<f32>>, String> {
     let total = l.len();
+    let nch = if stereo { 12 } else { 6 };
     // 25% overlap (the HT-Demucs default). Less is faster but changes the bass and
     // drums noticeably; VC_OVL=8 tries 1/8.
     let overlap = SEG / std::env::var("VC_OVL").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
@@ -510,7 +516,7 @@ fn run_model(l: &[f32], r: &[f32], progress: &AtomicU32, cancel: &std::sync::ato
         win[i] = f;
         win[SEG - 1 - i] = f;
     }
-    let mut out: Vec<Vec<f32>> = (0..6).map(|_| vec![0f32; total]).collect();
+    let mut out: Vec<Vec<f32>> = (0..nch).map(|_| vec![0f32; total]).collect();
     let mut wsum = vec![0f32; total];
     // The GPU runs window c+1 while a CPU thread finishes window c (inverse STFT + overlap-add).
     let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, usize, Out)>(1);
@@ -524,6 +530,15 @@ fn run_model(l: &[f32], r: &[f32], progress: &AtomicU32, cancel: &std::sync::ato
                 }
                 for s in 0..6 {
                     let (bl, br) = (s * 2 * SEG, (s * 2 + 1) * SEG);
+                    if stereo {
+                        for (ch, b) in [(2 * s, bl), (2 * s + 1, br)] {
+                            let o = &mut out[ch][start..start + clen];
+                            for i in 0..clen {
+                                o[i] += stems[b + i] * win[i];
+                            }
+                        }
+                        continue;
+                    }
                     let o = &mut out[s][start..start + clen];
                     for i in 0..clen {
                         o[i] += 0.5 * (stems[bl + i] + stems[br + i]) * win[i];
@@ -821,4 +836,55 @@ mod resample_tests {
         let zc = y[2000..20000].windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
         assert!((zc as i32 - 816).abs() <= 2, "zero crossings {}", zc);
     }
+}
+
+/// Full-quality stems for offline mixing: 44.1 kHz stereo WAVs (drums, bass, music = other+guitar+piano, vocals).
+pub fn stems_hq(song: &Path, out: &Path) -> Result<(), String> {
+    ensure_model();
+    loop {
+        match model_state() {
+            ModelState::Ready => break,
+            ModelState::Failed(e) => return Err(e),
+            _ => std::thread::sleep(std::time::Duration::from_millis(500)),
+        }
+    }
+    let (l, r, sr) = decode_stereo(song)?;
+    let (l, r) = (resample(&l, sr, MSR), resample(&r, sr, MSR));
+    let st = run_model_ch(&l, &r, &AtomicU32::new(0), &std::sync::atomic::AtomicBool::new(false), true)?;
+    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    // model order: drums, bass, other, vocals, guitar, piano
+    let sum = |idx: &[usize], ch: usize| -> Vec<f32> {
+        let mut v = vec![0f32; l.len()];
+        for &k in idx {
+            for (a, b) in v.iter_mut().zip(&st[2 * k + ch]) {
+                *a += *b;
+            }
+        }
+        v
+    };
+    for (name, idx) in [("drums", vec![0usize]), ("bass", vec![1]), ("music", vec![2, 4, 5]), ("vocals", vec![3])] {
+        write_wav_stereo(&out.join(format!("{}.wav", name)), &sum(&idx, 0), &sum(&idx, 1), MSR);
+    }
+    println!("wrote 44.1 kHz stereo stems to {}", out.display());
+    Ok(())
+}
+
+fn write_wav_stereo(path: &Path, l: &[f32], r: &[f32], sr: u32) {
+    let n = l.len().min(r.len());
+    let data_len = (n * 4) as u32;
+    let mut b = Vec::with_capacity(44 + n * 4);
+    b.extend_from_slice(b"RIFF");
+    b.extend_from_slice(&(36 + data_len).to_le_bytes());
+    b.extend_from_slice(b"WAVEfmt ");
+    for v in [16u32.to_le_bytes().to_vec(), 1u16.to_le_bytes().to_vec(), 2u16.to_le_bytes().to_vec(), sr.to_le_bytes().to_vec(), (sr * 4).to_le_bytes().to_vec(), 4u16.to_le_bytes().to_vec(), 16u16.to_le_bytes().to_vec()] {
+        b.extend_from_slice(&v);
+    }
+    b.extend_from_slice(b"data");
+    b.extend_from_slice(&data_len.to_le_bytes());
+    for i in 0..n {
+        for x in [l[i], r[i]] {
+            b.extend_from_slice(&((x.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+        }
+    }
+    let _ = std::fs::write(path, b);
 }

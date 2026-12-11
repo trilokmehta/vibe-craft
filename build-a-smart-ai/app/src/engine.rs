@@ -18,6 +18,11 @@ pub enum Style {
     /// Reverb wash: the outgoing song is thrown into a big reverb and fades into the tail,
     /// the next song comes up out of it. Works across a key clash.
     ReverbWash,
+    /// Record scratch: used when the two songs cannot be beat-matched or the beat grid is not
+    /// trustworthy. The outgoing deck is grabbed and scratched (baby scratches with crossfader
+    /// chops, an echo tail), then the next song is dropped in on the beat. No two grids are
+    /// ever played against each other, so nothing can sound off-beat.
+    Scratch,
     /// The original plain equal-power crossfade (kept as a baseline for `--mix-eval`).
     Plain,
 }
@@ -32,6 +37,7 @@ impl Style {
             Style::Plain => "Plain crossfade",
             Style::LoopRoll => "Loop roll, drop in on the one",
             Style::ReverbWash => "Reverb wash out",
+            Style::Scratch => "Record scratch, drop in on the beat",
         }
     }
 }
@@ -51,6 +57,9 @@ pub struct Pending {
     pub out_bpm_eff: f32,
     /// Per-layer fade windows built from the songs' layers (Phase 3).
     pub script: Option<Script>,
+    /// A loop (start, end in samples) the outgoing deck holds once it reaches the end of it, so a
+    /// long blend can run past where the song's own content stops.
+    pub loop_out: Option<(f64, f64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -150,6 +159,21 @@ pub fn trans_params(style: Style, x: f32) -> (TP, TP) {
             o.stem = [1.0 - sm(0.1, 0.4, x), 1.0, 1.0 - sm(0.2, 0.45, x), 1.0, 1.0];
             i.stem = [sm(0.6, 0.9, x), 1.0, sm(0.55, 0.75, x), sm(0.3, 0.6, x), 1.0];
         }
+        Style::Scratch => {
+            // Crossfader chops (one per beat of the 6-beat move) from the grab until the drop,
+            // then the old song is cut and the new one comes in on the one.
+            let chop = if x > 0.3 && x < SCRATCH_CUT - 0.02 {
+                let c = (x * 6.0 * 2.0 * PI).sin();
+                1.0 - 0.8 * (1.0 - sm(-0.25, 0.25, c)) * sm(0.3, 0.36, x)
+            } else {
+                1.0
+            };
+            o.gain = chop * (1.0 - sm(SCRATCH_CUT - 0.02, SCRATCH_CUT, x));
+            o.high = 1.0 + 0.4 * sm(0.0, 0.2, x);
+            o.low = 1.0 - 0.5 * sm(0.1, 0.5, x);
+            o.echo = 0.7 * sm(0.55, 0.8, x) * (1.0 - sm(SCRATCH_CUT + 0.01, SCRATCH_CUT + 0.04, x));
+            i.gain = sm(SCRATCH_CUT - 0.012, SCRATCH_CUT + 0.01, x);
+        }
         Style::Plain => {
             o.gain = (x * PI / 2.0).cos();
             i.gain = (x * PI / 2.0).sin();
@@ -173,6 +197,24 @@ pub fn trans_params(style: Style, x: f32) -> (TP, TP) {
         }
     }
     (o, i)
+}
+
+/// Progress at which a scratch transition drops the next song in (5 of its 6 beats).
+pub const SCRATCH_CUT: f32 = 5.0 / 6.0;
+
+/// Playback speed (1.0 = normal, negative = backwards) of the scratched deck at progress `x`
+/// of a transition that lasts `secs`, for a song playing at `base` speed with `beat` seconds
+/// per beat. The hand grabs the record (speed falls to about a third), then pushes and pulls it
+/// about four times a beat, getting a little faster towards the drop. Net travel is slightly
+/// forward, so the sample stays near the same musical spot.
+pub fn scratch_speed(x: f32, secs: f32, base: f64, beat: f32) -> f64 {
+    let grab = sm(0.0, 0.12, x);
+    let t = x * secs;
+    let f = 2.0 / beat.max(0.2); // two push-pull cycles per beat
+    let phase = 2.0 * PI * f * t * (1.0 + 0.25 * x);
+    let reach = 0.22 * beat; // seconds of audio travelled each way
+    let amp = 2.0 * PI * f * reach;
+    base * (1.0 - 0.65 * grab as f64) + (amp * phase.cos() * grab) as f64
 }
 
 /// Loop length (beats) of the outgoing deck during a loop roll at progress x; 0 = no loop.
@@ -386,6 +428,9 @@ pub struct Deck {
     pub to_dj: bool,
     /// Held by a scrub drag: the deck stands still (silent) until released.
     pub hold: bool,
+    /// Record-scratch speed (see `scratch_speed`): when set the deck reads the audio directly at
+    /// this speed, forwards or backwards, instead of at its tempo.
+    pub scratch: Option<f64>,
     lp1: f32,
     st: Stretch,
     s0: [f32; NL],
@@ -419,6 +464,29 @@ impl Deck {
         }
         if (self.pos - self.expect).abs() > 3.0 {
             self.need_reset = true;
+        }
+        if self.scratch.is_some() {
+            // scratching: read the audio at the scratch position, no stretching
+            self.need_reset = true;
+            self.stretching = false;
+            let pos = self.pos.max(0.0);
+            let i = pos as usize;
+            if i + 1 >= p.len() {
+                return None;
+            }
+            let fr = (pos - i as f64) as f32;
+            let g = self.sgc;
+            return Some(match stems {
+                Some(s) => {
+                    let mut v = 0.0;
+                    for k in 0..NL {
+                        let d = &s.data[k];
+                        v += (d[i] * (1.0 - fr) + d[i + 1] * fr) * g[k];
+                    }
+                    v
+                }
+                None => p[i] * (1.0 - fr) + p[i + 1] * fr,
+            });
         }
         let i = self.pos as usize;
         if i + 1 >= p.len() {
@@ -501,6 +569,7 @@ impl Deck {
             to_main: true,
             to_dj: false,
             hold: false,
+            scratch: None,
             lp1: 0.0,
             st: Stretch::new(),
             s0: [0.0; NL],
@@ -578,10 +647,14 @@ impl Deck {
             self.declick -= 1;
         }
         let inc = SR as f64 / out_sr as f64;
-        self.pos += self.rate * inc;
+        self.pos += self.scratch.unwrap_or(self.rate) * inc;
+        if self.pos < 0.0 {
+            self.pos = 0.0;
+        }
         if self.loop_on && self.pos >= self.loop_b {
             self.pos = self.loop_a + (self.pos - self.loop_b);
             self.need_reset = true;
+            self.declick = self.declick.max(80); // a 2 ms dip hides the splice
         }
         self.expect = self.pos;
         if self.ease {
@@ -1113,6 +1186,12 @@ impl Mixer {
         let beat = 60.0 / p.out_bpm_eff.max(40.0);
         self.delay = (((beat * 0.75) * self.sr) as usize).clamp(1000, self.dl.len() - 1);
         self.roll = None;
+        if let Some((a, b)) = p.loop_out {
+            let d = &mut self.decks[out];
+            d.loop_a = a;
+            d.loop_b = b;
+            d.loop_on = true;
+        }
         if p.style == Style::LoopRoll {
             let d = &mut self.decks[out];
             let spb = SR as f64 * 60.0 / d.bpm.max(40.0) as f64;
@@ -1125,6 +1204,11 @@ impl Mixer {
         // Beat-matched mix: lock the incoming deck to the outgoing beat so the kicks
         // never drift apart, holding the alignment the DJ chose for the entry.
         self.decks[inn].lock_auto = false;
+        if p.style == Style::Scratch {
+            // the next song waits (silent, still) until the drop
+            self.decks[inn].hold = true;
+            self.decks[out].scratch = Some(self.decks[out].rate);
+        }
         // The outgoing tempo may have moved since the mix was planned (rate easing back to 1.0,
         // a sync bend), so lock to the tempo it has *now*, not to the planned one. The old
         // exact-match test (0.3%) silently skipped the lock and the beats drifted apart.
@@ -1140,7 +1224,8 @@ impl Mixer {
                 }
             }
         }
-        if let Some((rate, err, _)) = self.phase_target(inn, false) {
+        let lockable = if p.style == Style::Scratch { None } else { self.phase_target(inn, false) };
+        if let Some((rate, err, _)) = lockable {
             if (rate / p.in_rate - 1.0).abs() < 0.06 {
                 let d = &mut self.decks[inn];
                 d.rate = rate;
@@ -1207,6 +1292,21 @@ impl Mixer {
             }
             tp[t.out] = o;
             tp[t.inn] = i;
+            if t.style == Style::Scratch {
+                let dk = &self.decks[t.out];
+                let beat = 60.0 / (dk.bpm.max(40.0) * dk.rate as f32);
+                let secs = t.total as f32 / sr;
+                let v = scratch_speed(x, secs, dk.rate, beat);
+                self.decks[t.out].scratch = if x < SCRATCH_CUT { Some(v) } else { None };
+                // the next song is released exactly on the drop
+                let wait = x < SCRATCH_CUT - 0.012;
+                let dk = &mut self.decks[t.inn];
+                if dk.hold && !wait {
+                    dk.need_reset = true;
+                    dk.declick = 48;
+                }
+                dk.hold = wait;
+            }
             if let Some((d, a, spb, cur)) = self.roll {
                 let b = loop_roll_beats(x);
                 if b != cur {
@@ -1290,6 +1390,9 @@ impl Mixer {
             if t.elapsed >= t.total {
                 let t = *t;
                 self.decks[t.out].playing = false;
+                self.decks[t.out].scratch = None;
+                self.decks[t.out].loop_on = false;
+                self.decks[t.inn].hold = false;
                 if let Some((d, ..)) = self.roll.take() {
                     self.decks[d].loop_on = false;
                 }
@@ -1365,13 +1468,80 @@ mod tests {
             m.decks[0].pos = 40000.0;
             m.decks[1].bpm = 124.0;
             let dur = 16.0 * 60.0 / 124.0;
-            m.pending = Some(Pending { deck_in: 1, trigger: 40000.0, start_pos: 10_000.0, in_rate: 1.0, dur_secs: dur, style, out_bpm_eff: 124.0, script: None });
+            m.pending = Some(Pending { deck_in: 1, trigger: 40000.0, start_pos: 10_000.0, in_rate: 1.0, dur_secs: dur, style, out_bpm_eff: 124.0, script: None, loop_out: None });
             m.render_virtual(dur + 1.0);
             assert!(m.trans.is_none(), "{:?} finished", style);
             assert_eq!(m.active, 1);
             assert!(!m.decks[0].loop_on, "loop released after the roll");
             assert!(m.peak_seen.is_finite() && m.peak_seen > 0.0);
         }
+    }
+
+    #[test]
+    fn scratch_moves_back_and_forth_then_drops_the_next_song() {
+        let mut m = mixer_with_decks();
+        m.decks[0].bpm = 120.0;
+        m.decks[0].pos = 100_000.0;
+        m.decks[1].bpm = 90.0;
+        let dur = 6.0 * 60.0 / 120.0;
+        m.pending = Some(Pending { deck_in: 1, trigger: 100_000.0, start_pos: 10_000.0, in_rate: 1.0, dur_secs: dur, style: Style::Scratch, out_bpm_eff: 120.0, script: None, loop_out: None });
+        let (mut back, mut fwd) = (false, false);
+        let mut last = 100_000.0;
+        let mut in_pos_before_drop = None;
+        let blocks = ((dur * 48000.0) as usize + 4000) / 32;
+        let mut buf = vec![0f32; 64];
+        for n in 0..blocks {
+            m.render(&mut buf, 2);
+            if m.trans.is_some() {
+                let p = m.decks[0].pos;
+                if p < last - 0.5 {
+                    back = true;
+                }
+                if p > last + 0.5 {
+                    fwd = true;
+                }
+                last = p;
+                let x = m.trans_progress().unwrap_or(0.0);
+                if x < SCRATCH_CUT - 0.02 && n > 10 {
+                    in_pos_before_drop = Some(m.decks[1].pos);
+                }
+            }
+        }
+        assert!(back && fwd, "the record is pushed and pulled");
+        assert_eq!(in_pos_before_drop, Some(10_000.0), "next song waits at its entry until the drop");
+        assert!(m.trans.is_none() && m.active == 1);
+        assert!(!m.decks[1].hold && m.decks[0].scratch.is_none());
+        assert!(m.decks[1].pos > 10_000.0, "next song plays after the drop");
+        assert!(m.peak_seen.is_finite() && m.peak_seen > 0.0 && m.peak_seen < 1.2);
+    }
+
+    #[test]
+    fn a_held_loop_keeps_the_outgoing_song_going_through_a_long_blend() {
+        let mut m = mixer_with_decks();
+        m.decks[0].bpm = 120.0;
+        m.decks[0].pos = 50_000.0;
+        m.decks[1].bpm = 120.0;
+        let bar = 4.0 * SR as f64 * 0.5;
+        let (a, b) = (50_000.0 + 2.0 * bar, 50_000.0 + 4.0 * bar); // 2-bar loop 4 bars in
+        let dur = 32.0 * 0.5; // 32 beats: 8 bars, longer than the 4 bars before the loop end
+        m.pending = Some(Pending { deck_in: 1, trigger: 50_000.0, start_pos: 10_000.0, in_rate: 1.0, dur_secs: dur, style: Style::Blend, out_bpm_eff: 120.0, script: None, loop_out: Some((a, b)) });
+        let mut buf = vec![0f32; 64];
+        let mut wrapped = false;
+        let mut last = 50_000.0;
+        for _ in 0..((dur * 48000.0) as usize / 32 + 100) {
+            m.render(&mut buf, 2);
+            if m.trans.is_some() {
+                let p = m.decks[0].pos;
+                if p < last - 1000.0 {
+                    wrapped = true;
+                }
+                assert!(p < b + 100.0, "the outgoing song never plays past the loop end");
+                last = p;
+            }
+        }
+        assert!(wrapped, "the loop was held");
+        assert!(m.trans.is_none() && m.active == 1 && !m.decks[0].loop_on);
+        assert!(buf.iter().all(|v| v.is_finite()));
     }
 
     #[test]
@@ -1527,7 +1697,7 @@ mod routing_tests {
         m.decks[1].bpm = 120.0;
         m.grid_lock = true;
         // section start is on deck 1's own bar line (origin 0), but the playing deck is mid-beat
-        m.pending = Some(Pending { deck_in: 1, trigger: 0.0, start_pos: 4.0 * m.decks[1].spb() * 3.0, in_rate: 1.0, dur_secs: 8.0, style: Style::Blend, out_bpm_eff: 120.0, script: None });
+        m.pending = Some(Pending { deck_in: 1, trigger: 0.0, start_pos: 4.0 * m.decks[1].spb() * 3.0, in_rate: 1.0, dur_secs: 8.0, style: Style::Blend, out_bpm_eff: 120.0, script: None, loop_out: None });
         m.render_virtual(0.05);
         assert!(m.phase_ms(1).unwrap().abs() < 20.0, "phase {} ms", m.phase_ms(1).unwrap());
     }
@@ -1541,7 +1711,7 @@ mod routing_tests {
         m.decks[0].pos = 50_000.0;
         m.decks[1].bpm = 120.0;
         let planned = 1.0; // the plan assumed an outgoing tempo of 1.0
-        m.pending = Some(Pending { deck_in: 1, trigger: 0.0, start_pos: 10_000.0, in_rate: planned, dur_secs: 8.0, style: Style::Blend, out_bpm_eff: 120.0, script: None });
+        m.pending = Some(Pending { deck_in: 1, trigger: 0.0, start_pos: 10_000.0, in_rate: planned, dur_secs: 8.0, style: Style::Blend, out_bpm_eff: 120.0, script: None, loop_out: None });
         m.render_virtual(0.1);
         assert!(m.decks[1].lock_auto, "beats must be locked");
         assert!((m.decks[1].eff_bpm() - m.decks[0].eff_bpm()).abs() < 1.0);
@@ -1604,7 +1774,7 @@ mod routing_tests {
         m.decks[0].pos = 40_000.0;
         m.decks[1].bpm = 120.0;
         // B is first played 124/120 faster to sit on A's tempo
-        m.pending = Some(Pending { deck_in: 1, trigger: 0.0, start_pos: 10_000.0, in_rate: 124.0 / 120.0, dur_secs: 8.0, style: Style::Blend, out_bpm_eff: 124.0, script: None });
+        m.pending = Some(Pending { deck_in: 1, trigger: 0.0, start_pos: 10_000.0, in_rate: 124.0 / 120.0, dur_secs: 8.0, style: Style::Blend, out_bpm_eff: 124.0, script: None, loop_out: None });
         m.render_virtual(0.2);
         let t = m.trans.expect("transition running");
         let (r0, r1) = t.ramp.expect("tempo ramp planned");

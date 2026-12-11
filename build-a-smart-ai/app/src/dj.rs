@@ -534,6 +534,8 @@ pub struct MixChoice {
     pub in_pos: f64,
     pub beats: u32,
     pub why: String,
+    /// Loop the outgoing deck must hold for the blend to fit (start, end in samples).
+    pub loop_out: Option<(f64, f64)>,
 }
 
 fn bar_len(t: &Track) -> f64 {
@@ -684,6 +686,9 @@ pub struct MixOpts {
     /// DJ feel: aim to leave the outgoing song around where the training DJs did (about 2.5 min
     /// before its end, ~45 s of play) instead of letting it play out.
     pub club: bool,
+    /// The outgoing song ends on a loop (see `tail_loop`, checked against the audio). An exit
+    /// close to its end may then run a longer blend: the deck holds the loop until the blend is done.
+    pub tail_loop: Option<LoopSpan>,
 }
 
 /// The most useful exit points of a song (any location), in time order.
@@ -702,6 +707,19 @@ pub fn top_in_points(t: &Track, max: usize) -> Vec<MixPoint> {
     v.truncate(max);
     v.sort_by(|a, b| a.pos.partial_cmp(&b.pos).unwrap());
     v
+}
+
+/// Where a scratch transition drops the next song in: the first section within its opening 45%
+/// that is already at (nearly) full level, so the drop lands on the music and not on a quiet
+/// intro (there is no beat-matched blend to carry one). Falls back to the song's first bar.
+pub fn scratch_entry(t: &Track) -> f64 {
+    let first = t.start_pos();
+    let melody = melody_onset(t);
+    in_points(t)
+        .into_iter()
+        .find(|p| p.pos >= first && p.pos >= melody - 1.0 && p.pos < 0.45 * t.samples() as f64 && p.lvl >= 0.75)
+        .map(|p| p.pos)
+        .unwrap_or(first)
 }
 
 pub fn clock_str(samples: f64) -> String {
@@ -773,19 +791,31 @@ pub fn choose_mix(ta: &Track, tin: &Track, pos: f64, rate: f64, beats_cap: u32, 
     let (_, med_a) = track_levels(ta);
     let (_, med_b) = track_levels(tin);
     let limited = opts.out_limit.is_some() || opts.force_out.is_some() || win.is_some();
-    let mut best: Option<(f32, MixPoint, MixPoint, u32, String)> = None;
+    // A loop at the end of the outgoing song lets a blend run past the end of its content, as long
+    // as the exit is before the loop's end and the limit is the song's own fade, not a chosen section.
+    let own_limit = opts.out_limit.map(|l| l >= loud_end(ta) - 1.0).unwrap_or(true);
+    let loop_ok = opts.tail_loop.filter(|_| own_limit && opts.force_out.is_none() && win.is_none());
+    let loop_room = if loop_ok.is_some() { LOOP_EXTRA_BARS * ba } else { 0.0 };
+    let mut best: Option<(f32, MixPoint, MixPoint, u32, String, Option<(f64, f64)>)> = None;
     for &beats in &lengths {
         let trans_bars = (beats as f64 / 4.0).ceil().max(1.0);
         for o in &outs {
             if win.is_none() && o.pos < earliest && opts.force_out.is_none() {
                 continue;
             }
+            let mut looped = None;
             if win.is_none() && opts.force_out.is_none() && o.pos + trans_bars * ba > a_end + ba {
-                continue;
+                match loop_ok {
+                    Some(l) if o.pos < l.b - ba && o.pos + trans_bars * ba <= a_end + loop_room => looped = Some((l.a, l.b)),
+                    _ => continue,
+                }
             }
             if let Some(lim) = opts.out_limit {
                 if o.pos + trans_bars * ba > lim + 0.5 * ba {
-                    continue;
+                    match loop_ok {
+                        Some(l) if o.pos < l.b - ba && o.pos + trans_bars * ba <= lim + loop_room => looped = Some((l.a, l.b)),
+                        _ => continue,
+                    }
                 }
             }
             let ob = vp.map(|(pa, _)| crate::vibe::out_bonus(pa, o.pos, trans_bars));
@@ -854,18 +884,166 @@ pub fn choose_mix(ta: &Track, tin: &Track, pos: f64, rate: f64, beats_cap: u32, 
                 let crowded = (0.5 * (o.lvl + n.lvl)).clamp(0.0, 1.0);
                 s += LENGTH_WEIGHT * (trans_bars as f32 / max_bars) * (1.0 - 2.0 * crowded);
                 if best.as_ref().map(|b| s > b.0).unwrap_or(true) {
-                    best = Some((s, o.clone(), n.clone(), beats, vibe_why));
+                    best = Some((s, o.clone(), n.clone(), beats, vibe_why, looped));
                 }
             }
         }
     }
-    best.map(|(_, o, n, beats, vw)| MixChoice {
+    best.map(|(_, o, n, beats, vw, looped)| MixChoice {
         out_pos: o.pos,
         in_pos: n.pos,
         beats,
-        why: format!("leaves {} at {} ({}), enters {} at {} ({}){}", ta.title, clock(o.pos), o.kind, tin.title, clock(n.pos), n.kind, vw),
+        why: format!(
+            "leaves {} at {} ({}), enters {} at {} ({}){}{}",
+            ta.title,
+            clock(o.pos),
+            o.kind,
+            tin.title,
+            clock(n.pos),
+            n.kind,
+            vw,
+            match (looped, opts.tail_loop) {
+                (Some(_), Some(l)) => format!("; holds the last {} bars of {} as a loop to finish the blend", l.bars, ta.title),
+                _ => String::new(),
+            }
+        ),
+        loop_out: looped,
     })
 }
+
+// ------------------------------------------------------------------ loops
+
+/// A stretch of a song that repeats itself and so can be held on the deck as a loop.
+#[derive(Clone, Copy, Debug)]
+pub struct LoopSpan {
+    /// Loop start and end in samples (bar lines of the song).
+    pub a: f64,
+    pub b: f64,
+    pub bars: u32,
+    /// 0..1: how identical the last two passes of the loop are (1 = bit-for-bit repeat).
+    pub score: f32,
+}
+
+/// How alike bars `e-n..e` and `e-2n..e-n` are, from the per-bar loudness / low / mid levels.
+/// Looped (sequenced) music repeats its bars almost exactly; a played or sung passage does not.
+fn repeat_score(bars: &[[f32; 3]], e: usize, n: usize) -> f32 {
+    if e < 2 * n {
+        return 0.0;
+    }
+    let mut d = 0f32;
+    let mut c = 0f32;
+    for k in 0..n {
+        let (x, y) = (&bars[e - n + k], &bars[e - 2 * n + k]);
+        for ch in 0..3 {
+            d += (x[ch] - y[ch]).abs() / (x[ch] + y[ch] + 1e-4);
+            c += 1.0;
+        }
+    }
+    (1.0 - 4.0 * d / c.max(1.0)).clamp(0.0, 1.0)
+}
+
+/// The loop that ends a song's content: the last 2, 4 or 8 bars before its fade-out, when they
+/// repeat the bars before them closely enough to be held as a loop under a longer blend.
+/// Vocal passages are not offered (a singer looped sounds stuck); sequenced beds are.
+pub fn tail_loop(t: &Track) -> Option<LoopSpan> {
+    let bars = &t.a.bars;
+    let ba = bar_len(t);
+    if bars.len() < 24 || ba <= 0.0 {
+        return None;
+    }
+    let end = loud_end(t).min(t.a.origin + t.a.last_bar as f64 * ba);
+    let e = (((end - t.a.origin) / ba).floor() as usize).min(bars.len());
+    let (level, med) = track_levels(t);
+    let mut best: Option<LoopSpan> = None;
+    for n in [8usize, 4, 2] {
+        if e < t.a.first_bar + 3 * n {
+            continue;
+        }
+        let sc = repeat_score(bars, e, n);
+        // a longer loop is musically better; only pick a shorter one if it is clearly tighter
+        if sc < LOOP_MIN_SCORE || best.map(|b| sc < b.score + 0.04).unwrap_or(false) {
+            continue;
+        }
+        let lvl = mean_rms(bars, (e - n) as isize, e as isize) / level;
+        let voc = mean_vocal(bars, (e - n) as isize, e as isize) / med;
+        if lvl < 0.5 || voc > LOOP_MAX_VOCAL {
+            continue;
+        }
+        best = Some(LoopSpan { a: t.a.origin + (e - n) as f64 * ba, b: t.a.origin + e as f64 * ba, bars: n as u32, score: sc });
+    }
+    best
+}
+
+/// Checks a loop against the actual audio: how closely the last pass of the loop repeats the
+/// pass before it, beat by beat, in six frequency bands (1 = identical, falls as the passes differ).
+pub fn loop_audio_score(pcm: &[f32], l: &LoopSpan, bpm: f32) -> f32 {
+    let beat = crate::tracks::SR as f64 * 60.0 / bpm as f64;
+    let n = l.bars as usize * 4; // beats per pass
+    let (a, b) = (l.a as usize, l.b as usize);
+    if b <= a || b > pcm.len() || a < (b - a) {
+        return 0.0;
+    }
+    let start = a - (b - a); // the pass before the loop
+    let sr = crate::tracks::SR as f32;
+    let cut = [120.0f32, 400.0, 1200.0, 3500.0, 9000.0];
+    let alpha: Vec<f32> = cut.iter().map(|f| 1.0 - (-2.0 * std::f32::consts::PI * f / sr).exp()).collect();
+    let mut lp = [0f32; 5];
+    let mut feats: Vec<[f32; 6]> = Vec::new();
+    let mut chunk = [0f32; 6];
+    let mut cnt = 0usize;
+    let mut next = 1usize;
+    for i in start..b {
+        let x = pcm[i];
+        for k in 0..5 {
+            lp[k] += alpha[k] * (x - lp[k]);
+        }
+        // lp[k] holds the signal below cut-off k, so neighbours differ by one band
+        let mut e = [0f32; 6];
+        e[0] = lp[0];
+        for k in 1..5 {
+            e[k] = lp[k] - lp[k - 1];
+        }
+        e[5] = x - lp[4];
+        for k in 0..6 {
+            chunk[k] += e[k] * e[k];
+        }
+        cnt += 1;
+        if (i - start + 1) as f64 >= next as f64 * beat {
+            let mut f = [0f32; 6];
+            for k in 0..6 {
+                f[k] = (1.0 + 100.0 * (chunk[k] / cnt.max(1) as f32).sqrt()).ln();
+            }
+            feats.push(f);
+            chunk = [0f32; 6];
+            cnt = 0;
+            next += 1;
+        }
+    }
+    // the last chunk of a pass can fall a sample short; compare the beats both passes have
+    let n = n.min(feats.len() / 2);
+    if n + 1 < l.bars as usize * 4 {
+        return 0.0;
+    }
+    // mean absolute difference of the log band levels, beat by beat: 0 for an exact repeat
+    let mut d = 0f32;
+    for k in 0..n {
+        let (x, y) = (&feats[k], &feats[n + k]);
+        for c in 0..6 {
+            d += (x[c] - y[c]).abs();
+        }
+    }
+    1.0 / (1.0 + 6.0 * d / (6 * n) as f32)
+}
+
+/// Loops whose last two passes match less than this (`loop_audio_score`) are not used.
+pub const LOOP_AUDIO_MIN: f32 = 0.78;
+
+/// Most bars a blend may run past the end of the outgoing song's content on the strength of a loop.
+const LOOP_EXTRA_BARS: f64 = 8.0;
+/// Minimum `repeat_score` for a passage to count as a loop.
+const LOOP_MIN_SCORE: f32 = 0.8;
+/// Loops with more vocal-band energy than this (relative to the song's median) are not offered.
+const LOOP_MAX_VOCAL: f32 = 1.15;
 
 // ------------------------------------------------- AutoMix energy + alignment helpers
 
@@ -1045,5 +1223,55 @@ mod fit_tests {
         assert_eq!(fit_blend_beats(0.0, 120.0, 16, true), 16);
         // high intensity (cap 8) stays punchy
         assert_eq!(fit_blend_beats(14.0, 120.0, 8, false), 8);
+    }
+}
+
+#[cfg(test)]
+mod loop_tests {
+    use super::*;
+
+    /// 64 bars at 120 BPM of noise hits: either a 4-bar pattern that repeats exactly, or fresh
+    /// random hits every bar.
+    fn hits(repeat: bool) -> (Vec<f32>, f64) {
+        let sr = crate::tracks::SR as usize;
+        let beat = sr / 2; // 120 BPM
+        let bar = beat * 4;
+        let mut seed = 12345u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let mut pat: Vec<(f32, f32)> = Vec::new(); // per beat: (pitch, level)
+        let mut pcm = vec![0f32; bar * 64];
+        for b in 0..64 * 4 {
+            if !repeat || b < 16 {
+                pat.push((0.02 + 0.3 * rnd(), 0.2 + 0.8 * rnd()));
+            }
+            let (p, lv) = if repeat { pat[b % 16] } else { pat[b] };
+            for i in 0..beat {
+                let t = i as f32;
+                pcm[b * beat + i] += (t * p).sin() * lv * (-t / 3000.0).exp() * 0.5;
+            }
+        }
+        (pcm, bar as f64)
+    }
+
+    #[test]
+    fn an_exact_repeat_scores_high_and_new_material_scores_low() {
+        let (rep, bar) = hits(true);
+        let (var, _) = hits(false);
+        let l = LoopSpan { a: 56.0 * bar, b: 60.0 * bar, bars: 4, score: 1.0 };
+        let s_rep = loop_audio_score(&rep, &l, 120.0);
+        let s_var = loop_audio_score(&var, &l, 120.0);
+        assert!(s_rep > 0.999, "repeat {}", s_rep);
+        assert!(s_var < s_rep - 0.02, "varied {} vs repeat {}", s_var, s_rep);
+    }
+
+    #[test]
+    fn bars_that_repeat_are_a_loop() {
+        let rep: Vec<[f32; 3]> = (0..32).map(|i| [0.2 + 0.05 * (i % 4) as f32, 0.1, 0.08 + 0.01 * (i % 4) as f32]).collect();
+        let var: Vec<[f32; 3]> = (0..32).map(|i| [0.2 + 0.05 * ((i * 7) % 5) as f32 + 0.003 * i as f32, 0.1 + 0.04 * ((i * 3) % 4) as f32, 0.08 + 0.02 * ((i * 5) % 3) as f32]).collect();
+        assert!(repeat_score(&rep, 32, 4) > 0.99);
+        assert!(repeat_score(&var, 32, 4) < LOOP_MIN_SCORE);
     }
 }

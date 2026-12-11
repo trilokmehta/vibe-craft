@@ -14,6 +14,10 @@ use std::sync::{Arc, Mutex};
 /// Enter the next song at a word shared with the outgoing singer (needs the words of both songs).
 const WORD_MIX: bool = true;
 const LOOP_ROLL_AUTO: bool = false;
+/// When the DJ is not sure two songs fit (no trustworthy beat grid, tempos too far apart to
+/// match) it scratches out of the old song and drops the next one in on the beat, instead of
+/// a long crossfade that could play two grids against each other. Not used in Smooth mode.
+const SCRATCH_AUTO: bool = true;
 
 pub fn hsv(h: f32, s: f32, v: f32) -> Color {
     let h = h.rem_euclid(1.0) * 6.0;
@@ -313,7 +317,7 @@ impl App {
             let d = &mut m.decks[0];
             d.pcm = Some(audio);
             d.track = Some(first);
-            d.pos = t.a.origin;
+            d.pos = t.start_pos();
             d.rate = 1.0;
             d.target_rate = 1.0;
             d.bpm = t.a.bpm;
@@ -433,7 +437,16 @@ impl App {
         let out_limit = if classic { sec_cur.map(|s| s.1) } else { Some(sec_cur.map(|s| s.1).unwrap_or(f64::MAX).min(a_fade)) };
         let out_window = if quick { Some((pos + 1.5 * sr * rate, pos + 10.0 * sr * rate)) } else { None };
         let out_limit = if quick { None } else { out_limit };
-        let opts = MixOpts { force_out: self.forced_out.filter(|f| f.0 == cur && f.1 > pos).map(|f| f.1), force_in: sec_next.map(|s| s.0), out_limit, out_window, after_melody: self.set.profile.after_melody(), club: !self.set.smooth };
+        // A loop at the end of the song (checked against its audio) lets the blend run to the end.
+        let tail_loop = if matched && !classic && !quick && !force && sec_cur.is_none() {
+            crate::dj::tail_loop(ta).filter(|l| {
+                let a = ta.audio();
+                crate::dj::loop_audio_score(&a, l, ta.a.bpm) >= crate::dj::LOOP_AUDIO_MIN
+            })
+        } else {
+            None
+        };
+        let opts = MixOpts { tail_loop, force_out: self.forced_out.filter(|f| f.0 == cur && f.1 > pos).map(|f| f.1), force_in: sec_next.map(|s| s.0), out_limit, out_window, after_melody: self.set.profile.after_melody(), club: !self.set.smooth };
         let calm = self.set.smooth;
         let mut bi: u32 = if self.set.intensity < 0.34 {
             32
@@ -462,7 +475,10 @@ impl App {
             && self.profiles.iter().any(|p| p.0 == cur)
             && self.profiles.iter().any(|p| p.0 == nt);
         // Tempos too far apart to beat-match: a long, smooth crossfade (like AutoMix), not an echo cut.
-        let (style, mut beats, in_rate) = if !auto || !grid_ok || (!matched && !classic) {
+        let scratch_ok = SCRATCH_AUTO && auto && !calm && !classic;
+        let (style, mut beats, in_rate) = if scratch_ok && (!grid_ok || !matched) {
+            (Style::Scratch, 0u32, 1.0)
+        } else if !auto || !grid_ok || (!matched && !classic) {
             (Style::Fade, 0u32, 1.0)
         } else if !matched {
             (Style::EchoOut, 8, 1.0)
@@ -488,7 +504,9 @@ impl App {
                 (Style::Blend, bi.min(16), r)
             }
         };
-        let mut dur = if style == Style::Fade {
+        let mut dur = if style == Style::Scratch {
+            6.0 * 60.0 / out_eff.clamp(70.0, 180.0) // six beats: five of scratching, then the drop
+        } else if style == Style::Fade {
             if force {
                 3.0
             } else {
@@ -498,7 +516,8 @@ impl App {
         } else {
             beats as f32 * 60.0 / out_eff.max(40.0)
         };
-        let mut l_trk = if style == Style::Fade { dur as f64 * sr * rate } else { beats as f64 * spb };
+        let mut l_trk = if matches!(style, Style::Fade | Style::Scratch) { dur as f64 * sr * rate } else { beats as f64 * spb };
+        let mut loop_out: Option<(f64, f64)> = None;
         let (trigger, mut in_pos, mut why) = if force {
             let t = if style != Style::Fade {
                 let b = next_boundary(origin, 4.0 * spb, pos + 0.35 * sr * rate);
@@ -511,6 +530,13 @@ impl App {
                 pos
             };
             (t, in_default, format!("you asked for the next song: mixing in on the next bar line, entering {} from its start", tin.title))
+        } else if style == Style::Scratch {
+            let t = if quick { pos + 2.0 * sr * rate } else { (a_end - l_trk - 0.2 * sr).max(pos) };
+            // on a beat line when the grid can be trusted
+            let t = if grid_ok { next_boundary(origin, spb, t).min((a_end - l_trk).max(pos)).max(pos) } else { t };
+            let reason = if !grid_ok { "no reliable beat grid in one of the songs" } else { "tempos too far apart to beat-match" };
+            let drop_at = if sec_next.is_some() { in_default } else { crate::dj::scratch_entry(tin) };
+            (t, drop_at, format!("not sure these two fit ({}): scratch out of {} and drop {} in at {}", reason, ta.title, tin.title, crate::dj::clock_str(drop_at)))
         } else if quick && style == Style::Fade {
             (pos + 2.0 * sr * rate, in_default, format!("auto mix: no shared beat, so a smart crossfade into {} starts in about 2 s", tin.title))
         } else if style == Style::Fade {
@@ -533,6 +559,7 @@ impl App {
         } {
             // The search may have found a better fit at a different blend length than
             // the one picked above; adopt it so the rest of the plan matches.
+            loop_out = c.loop_out;
             if c.beats != beats {
                 beats = c.beats;
                 dur = beats as f32 * 60.0 / out_eff.max(40.0);
@@ -556,7 +583,7 @@ impl App {
         // Do not throw away the last seconds: when the mix would finish just before the outgoing
         // song's real last sound (its last bar line or the start of its fade), stretch the mix so
         // the old song plays out to the end under the new one.
-        if !force && !quick && !classic && sec_cur.is_none() {
+        if !force && !quick && !classic && sec_cur.is_none() && style != Style::Scratch {
             let left = audible_end(ta) - (trigger + l_trk);
             if left > 0.05 * sr && left <= 6.0 * sr * rate {
                 dur += (left / (sr * rate)) as f32;
@@ -644,7 +671,7 @@ impl App {
                 d.stems = cached;
             }
             m.grid_lock = sec_next.is_some();
-            m.pending = Some(Pending { deck_in: inn, trigger, start_pos: in_pos, in_rate, dur_secs: dur, style, out_bpm_eff: out_eff, script });
+            m.pending = Some(Pending { deck_in: inn, trigger, start_pos: in_pos, in_rate, dur_secs: dur, style, out_bpm_eff: out_eff, script, loop_out });
         }
         let why = if key_shift != 0 {
             let (n1, l1) = shift_cam(crate::tracks::camelot(tin.a.key, tin.a.minor), 0);

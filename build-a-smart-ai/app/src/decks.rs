@@ -467,7 +467,7 @@ impl App {
         }
         dk.pcm = Some(audio);
         dk.track = Some(tid);
-        dk.pos = t.a.origin;
+        dk.pos = t.start_pos();
         dk.rate = 1.0;
         dk.target_rate = 1.0;
         dk.bpm = t.a.bpm;

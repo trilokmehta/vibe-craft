@@ -617,7 +617,7 @@ pub fn render_test(lib: &[crate::tracks::Track], pairs: usize) {
                 m.decks[d].pos = pos.max(0.0);
             }
             m.decks[0].playing = true;
-            m.pending = Some(Pending { deck_in: 1, trigger: c.out_pos, start_pos: c.in_pos, in_rate: if matched { rate } else { 1.0 }, dur_secs: dur, style, out_bpm_eff: ta.a.bpm, script: scr });
+            m.pending = Some(Pending { deck_in: 1, trigger: c.out_pos, start_pos: c.in_pos, in_rate: if matched { rate } else { 1.0 }, dur_secs: dur, style, out_bpm_eff: ta.a.bpm, script: scr, loop_out: None });
             let secs = 8.0 + dur + 10.0;
             let mut buf = vec![0f32; (SR as f32 * secs) as usize * 2];
             m.render(&mut buf, 2);

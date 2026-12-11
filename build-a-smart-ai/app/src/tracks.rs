@@ -259,6 +259,9 @@ pub struct Analysis {
     pub first_bar: usize,
     pub last_bar: usize,
     pub beat_conf: f32,
+    /// Sample where the music starts when the song opens with speech (film dialogue, a spoken
+    /// promo); 0 for songs that open with music. See `speech::music_start`.
+    pub music_start: f64,
 }
 
 fn onset_env(pcm: &[f32]) -> Vec<f32> {
@@ -587,6 +590,15 @@ pub fn analyze(pcm: &[f32]) -> Analysis {
             break;
         }
     }
+    // Songs that open with film dialogue or a spoken promo: the music starts where the talking
+    // ends, so that is the first bar (nothing should enter, loop or play from the dialogue).
+    let music_start = crate::speech::music_start(pcm).map(|s| s as f64 * SR as f64).unwrap_or(0.0);
+    if music_start > 0.0 {
+        let b = ((music_start - origin) / bar - 0.25).ceil().max(0.0) as usize;
+        if b + 8 < nb {
+            first_bar = first_bar.max(b);
+        }
+    }
     let mut last_bar = nb;
     for i in (0..nb).rev() {
         if bars[i][0] >= silence {
@@ -628,6 +640,7 @@ pub fn analyze(pcm: &[f32]) -> Analysis {
         first_bar,
         last_bar,
         beat_conf,
+        music_start,
     }
 }
 
@@ -799,6 +812,21 @@ pub fn load_saved_music_dir() {
             *CHOSEN_DIR.lock().unwrap() = Some(p);
         }
     }
+}
+
+pub fn collect_audio_pub(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    collect_audio(dir, 0, out);
+}
+
+/// A track made from decoded audio, for command-line probes.
+pub fn build_track_for_probe(path: &str, pcm: Vec<f32>) -> Track {
+    let title = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    make_track(None, title, String::new(), String::new(), String::new(), pcm)
+}
+
+/// Decodes a song file to mono PCM at the analysis rate (for command-line probes).
+pub fn decode_pcm(path: &std::path::Path) -> Result<Vec<f32>, String> {
+    decode_file(path).map(|d| d.pcm)
 }
 
 fn collect_audio(dir: &std::path::Path, depth: u32, out: &mut Vec<std::path::PathBuf>) {
@@ -1163,6 +1191,15 @@ fn cache_put(p: &std::path::Path, a: Arc<Vec<f32>>) {
 }
 
 impl Track {
+    /// Where the song should start playing from: its first beat, or the first bar of music
+    /// when it opens with speech.
+    pub fn start_pos(&self) -> f64 {
+        if self.a.music_start > 0.0 {
+            self.a.origin + self.a.first_bar as f64 * 4.0 * SR as f64 * 60.0 / self.a.bpm as f64
+        } else {
+            self.a.origin
+        }
+    }
     /// Number of samples (works whether or not the audio is currently in memory).
     pub fn samples(&self) -> usize {
         if self.path.is_some() {
